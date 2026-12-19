@@ -1,0 +1,339 @@
+// Campus Date — Prisma schema
+// Docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────── Enums ───────────────────────────
+
+/// The 4 strictly isolated matchmaking pools.
+/// BOY_SEEKING_GIRL <-> GIRL_SEEKING_BOY, LESBIAN <-> LESBIAN, GAY <-> GAY
+enum Pool {
+  BOY_SEEKING_GIRL
+  GIRL_SEEKING_BOY
+  LESBIAN
+  GAY
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  BANNED
+}
+
+enum OtpChannel {
+  EMAIL
+  PHONE
+}
+
+enum BlockReason {
+  CREEPY
+  SPAM
+  FAKE_PROFILE
+  HARASSMENT
+  OTHER
+}
+
+enum RoomStatus {
+  ACTIVE // 5-minute blind chat running
+  DECIDING // timer hit 0:00, waiting for Keep Talking / Pass
+  MATCHED // both chose Keep Talking -> persistent chat
+  ENDED // closed (skip, pass, block, disconnect, admin)
+}
+
+enum RoomEndReason {
+  SKIPPED
+  PASSED
+  BLOCKED
+  DISCONNECTED
+  ADMIN_FORCED
+  UNMATCHED
+}
+
+enum Decision {
+  KEEP_TALKING
+  PASS
+}
+
+enum MessageType {
+  TEXT
+  VOICE
+  SYSTEM
+}
+
+enum CallType {
+  AUDIO
+  VIDEO
+}
+
+enum CallOutcome {
+  DECLINED
+  COMPLETED
+  MISSED
+}
+
+// ─────────────────────────── Models ───────────────────────────
+
+/// Private account. Email/phone/birthdate are NEVER sent to other users —
+/// only the owner and admins. Public-facing data = displayName, avatarEmoji, bio.
+model User {
+  id          String        @id @default(cuid())
+  email       String?       @unique
+  phone       String?       @unique
+  role        Role          @default(USER)
+  status      AccountStatus @default(ACTIVE)
+  statusNote  String? // admin's reason for suspension/ban
+
+  // Public (shown to matches, never identifying)
+  displayName String?
+  avatarEmoji String?       @default("💖")
+  bio         String?       @db.VarChar(280)
+
+  // Private
+  birthYear   Int?
+
+  // Pool lock: set once during onboarding, only admin may change after.
+  pool         Pool?
+  poolLocked   Boolean   @default(false)
+  poolLockedAt DateTime?
+
+  onboardedAt DateTime?
+  lastSeenAt  DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  otpCodes       OtpCode[]
+  blocksMade     Block[]          @relation("BlocksMade")
+  blocksReceived Block[]          @relation("BlocksReceived")
+  roomsAsA       ChatRoom[]       @relation("RoomUserA")
+  roomsAsB       ChatRoom[]       @relation("RoomUserB")
+  messages       Message[]
+  matchesAsA     Match[]          @relation("MatchUserA")
+  matchesAsB     Match[]          @relation("MatchUserB")
+  adminActions   AdminAuditLog[]  @relation("AuditActor")
+  auditTargets   AdminAuditLog[]  @relation("AuditTarget")
+  queueEntry     QueueEntry?
+
+  @@index([pool, status])
+  @@index([status])
+}
+
+model OtpCode {
+  id         String     @id @default(cuid())
+  channel    OtpChannel
+  target     String // normalized email or E.164 phone
+  codeHash   String // sha256(code + secret); raw code is never stored
+  attempts   Int        @default(0)
+  expiresAt  DateTime
+  consumedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  userId String?
+  user   User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([target, createdAt])
+}
+
+/// Permanent, bidirectional block. A row (A -> B) means A and B can never
+/// be matched or see each other again. Flag threshold: >= 3 blocksReceived.
+model Block {
+  id        String      @id @default(cuid())
+  blockerId String
+  blockedId String
+  reason    BlockReason
+  note      String?     @db.VarChar(500)
+  roomId    String?
+  createdAt DateTime    @default(now())
+
+  blocker User      @relation("BlocksMade", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User      @relation("BlocksReceived", fields: [blockedId], references: [id], onDelete: Cascade)
+  room    ChatRoom? @relation(fields: [roomId], references: [id], onDelete: SetNull)
+
+  @@unique([blockerId, blockedId])
+  @@index([blockedId])
+}
+
+model ChatRoom {
+  id     String     @id @default(cuid())
+  pool   Pool
+  status RoomStatus @default(ACTIVE)
+
+  userAId String
+  userBId String
+  userA   User   @relation("RoomUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB   User   @relation("RoomUserB", fields: [userBId], references: [id], onDelete: Cascade)
+
+  // Server-authoritative 5-minute timer & 30s decision window
+  startedAt        DateTime  @default(now())
+  endsAt           DateTime
+  decisionDeadline DateTime?
+
+  typingAUntil DateTime?
+  typingBUntil DateTime?
+
+  decisionA Decision?
+  decisionB Decision?
+
+  endedAt   DateTime?
+  endReason RoomEndReason?
+  endedById String? // user or admin who ended it
+
+  createdAt DateTime @default(now())
+
+  messages    Message[]
+  blocks      Block[]
+  match       Match?
+  calls       CallLog[]
+  callSession CallSession?
+  rtcSignals  RtcSignal[]
+
+  @@index([status])
+  @@index([userAId])
+  @@index([userBId])
+}
+
+model Message {
+  id     String      @id @default(cuid())
+  roomId String
+  // null senderId = system message
+  senderId String?
+  type     MessageType @default(TEXT)
+
+  text String? @db.VarChar(2000)
+
+  // Voice notes (stored directly in Postgres so Vercel serverless works with zero disk storage)
+  audioUrl        String?
+  audioDurationMs Int?
+  audioMime       String?
+  audioData       Bytes?
+
+  createdAt DateTime @default(now())
+
+  room   ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  sender User?    @relation(fields: [senderId], references: [id], onDelete: SetNull)
+
+  @@index([roomId, createdAt])
+  @@index([senderId])
+}
+
+/// Created when both users choose "Keep Talking" at 0:00.
+/// userAId < userBId (sorted) to keep one row per pair.
+model Match {
+  id      String   @id @default(cuid())
+  userAId String
+  userBId String
+  roomId  String   @unique
+  active  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  endedAt   DateTime?
+
+  userA User     @relation("MatchUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB User     @relation("MatchUserB", fields: [userBId], references: [id], onDelete: Cascade)
+  room  ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@unique([userAId, userBId])
+  @@index([userBId])
+}
+
+/// Every admin action (ban, unban, pool change, force-end, maintenance...)
+model AdminAuditLog {
+  id       String  @id @default(cuid())
+  actorId  String?
+  targetId String?
+  action   String // e.g. USER_BANNED, POOL_CHANGED, ROOM_FORCE_ENDED, MAINTENANCE_ON
+  details  Json?
+  createdAt DateTime @default(now())
+
+  actor  User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+  target User? @relation("AuditTarget", fields: [targetId], references: [id], onDelete: SetNull)
+
+  @@index([createdAt])
+  @@index([targetId])
+}
+
+/// Global key/value site settings (e.g. maintenance_mode = "true").
+model SiteSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+/// Audio/video call history (signaling metadata only — media is P2P and never stored).
+model CallLog {
+  id          String      @id @default(cuid())
+  roomId      String
+  type        CallType
+  requesterId String
+  outcome     CallOutcome
+  startedAt   DateTime    @default(now())
+  connectedAt DateTime?
+  endedAt     DateTime?
+
+  room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId])
+}
+
+/// Persistent server activity log (logins, matches, blocks, calls, admin actions).
+model ActivityLog {
+  id        String   @id @default(cuid())
+  kind      String
+  message   String
+  userId    String?
+  roomId    String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
+
+/// Live matchmaking queue (serverless-safe replacement for in-memory Socket.io arrays).
+model QueueEntry {
+  userId     String   @id
+  pool       Pool
+  joinedAt   DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([pool, lastSeenAt])
+}
+
+/// Active or ringing mutual-consent audio/video call.
+model CallSession {
+  roomId      String    @id
+  type        CallType
+  fromId      String
+  toId        String
+  state       String // "ringing" | "active"
+  startedAt   DateTime  @default(now())
+  connectedAt DateTime?
+  expiresAt   DateTime
+
+  room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+}
+
+/// Ephemeral WebRTC signaling relay (offer / answer / ice). Only relayed while CallSession.state = "active".
+model RtcSignal {
+  id        String   @id @default(cuid())
+  roomId    String
+  fromId    String
+  toId      String
+  kind      String // "offer" | "answer" | "ice"
+  payload   Json
+  createdAt DateTime @default(now())
+
+  room ChatRoom @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  @@index([roomId, toId, createdAt])
+}
